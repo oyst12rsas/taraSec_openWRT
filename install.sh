@@ -2,7 +2,7 @@
 set -eu
 
 # TaraSec OpenWrt hotspot installer
-VERSION="0.1.0"
+VERSION="0.2.0"
 SSID="${TARASEC_SSID:-TaraSec}"
 RADIO="${TARASEC_RADIO:-}"
 NETWORK_NAME="tarasec"
@@ -12,11 +12,17 @@ NETMASK="255.255.255.0"
 DHCP_START="50"
 DHCP_LIMIT="151"
 LEASETIME="12h"
+PORTAL_FQDN="${TARASEC_PORTAL_FQDN:-tarasec.org}"
+PORTAL_PATH="${TARASEC_PORTAL_PATH:-/hotspot}"
+PORTAL_URL="https://${PORTAL_FQDN}${PORTAL_PATH}"
+REGISTER_URL="${TARASEC_REGISTER_URL:-${PORTAL_URL}/api/register}"
+FAS_SECURE_LEVEL="${TARASEC_FAS_SECURE_LEVEL:-4}"
+HOTSPOT_ID=""
+FAS_KEY=""
 
 log() { echo "[TaraSec] $*"; }
 warn() { echo "[TaraSec WARNING] $*" >&2; }
 die() { echo "[TaraSec ERROR] $*" >&2; exit 1; }
-
 have() { command -v "$1" >/dev/null 2>&1; }
 
 require_openwrt() {
@@ -28,9 +34,41 @@ require_openwrt() {
 install_packages() {
     log "Installing required packages if missing..."
     opkg update >/dev/null
-    for pkg in opennds; do
+    for pkg in opennds ca-bundle; do
         opkg list-installed "$pkg" 2>/dev/null | grep -q "^$pkg " || opkg install "$pkg"
     done
+}
+
+random_hex() {
+    bytes="$1"
+    if have hexdump; then
+        dd if=/dev/urandom bs="$bytes" count=1 2>/dev/null | hexdump -v -e '/1 "%02x"'
+    elif have od; then
+        dd if=/dev/urandom bs="$bytes" count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'
+    else
+        die "Need hexdump or od to generate a hotspot secret."
+    fi
+}
+
+load_or_create_identity() {
+    if uci -q get tarasec_hotspot.main >/dev/null 2>&1; then
+        HOTSPOT_ID="$(uci -q get tarasec_hotspot.main.hotspot_id || true)"
+        FAS_KEY="$(uci -q get tarasec_hotspot.main.fas_key || true)"
+    fi
+
+    [ -n "$HOTSPOT_ID" ] || HOTSPOT_ID="ts-$(random_hex 8)"
+    [ -n "$FAS_KEY" ] || FAS_KEY="$(random_hex 32)"
+
+    uci -q delete tarasec_hotspot.main || true
+    uci set tarasec_hotspot.main='hotspot'
+    uci set tarasec_hotspot.main.hotspot_id="$HOTSPOT_ID"
+    uci set tarasec_hotspot.main.portal_url="$PORTAL_URL"
+    uci set tarasec_hotspot.main.payment_url="${PORTAL_URL}?h=${HOTSPOT_ID}"
+    uci set tarasec_hotspot.main.register_url="$REGISTER_URL"
+    uci set tarasec_hotspot.main.fas_key="$FAS_KEY"
+    uci set tarasec_hotspot.main.software_version="$VERSION"
+    uci commit tarasec_hotspot
+    chmod 600 /etc/config/tarasec_hotspot 2>/dev/null || true
 }
 
 network_prefix_conflicts() {
@@ -58,8 +96,6 @@ choose_radio() {
         return
     fi
 
-    # Prefer the first enabled wifi-device. We add a virtual AP and do not replace
-    # existing SSIDs on that radio.
     for section in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
         disabled="$(uci -q get wireless."$section".disabled || echo 0)"
         [ "$disabled" = "1" ] && continue
@@ -83,7 +119,6 @@ configure_network() {
     uci set network.tarasec_dev='device'
     uci set network.tarasec_dev.name='br-tarasec'
     uci set network.tarasec_dev.type='bridge'
-
     uci commit network
 }
 
@@ -129,7 +164,6 @@ configure_firewall() {
     uci set firewall.tarasec_dhcp.dest_port='67-68'
     uci set firewall.tarasec_dhcp.proto='udp'
     uci set firewall.tarasec_dhcp.target='ACCEPT'
-
     uci commit firewall
 }
 
@@ -147,14 +181,58 @@ configure_wifi() {
 }
 
 configure_opennds() {
-    log "Configuring openNDS captive portal..."
-    if uci -q get opennds.@opennds[0] >/dev/null 2>&1; then
-        uci set opennds.@opennds[0].gatewayinterface='br-tarasec'
-        uci set opennds.@opennds[0].gatewayname='TaraSec'
-        uci set opennds.@opennds[0].enabled='1'
-        uci commit opennds
+    log "Configuring openNDS to use ${PORTAL_URL} as remote FAS..."
+    uci -q get opennds.@opennds[0] >/dev/null 2>&1 || die "openNDS UCI configuration was not found."
+
+    uci set opennds.@opennds[0].gatewayinterface='br-tarasec'
+    uci set opennds.@opennds[0].gatewayname="TaraSec-${HOTSPOT_ID}"
+    uci set opennds.@opennds[0].enabled='1'
+    uci set opennds.@opennds[0].fasport='443'
+    uci set opennds.@opennds[0].fasremotefqdn="$PORTAL_FQDN"
+    uci set opennds.@opennds[0].faspath="$PORTAL_PATH"
+    uci set opennds.@opennds[0].fas_secure_enabled="$FAS_SECURE_LEVEL"
+    uci set opennds.@opennds[0].faskey="$FAS_KEY"
+    uci commit opennds
+}
+
+install_helper() {
+    cat > /usr/bin/tarasec-hotspot-info <<'EOF'
+#!/bin/sh
+HOTSPOT_ID="$(uci -q get tarasec_hotspot.main.hotspot_id)"
+PORTAL_URL="$(uci -q get tarasec_hotspot.main.portal_url)"
+PAYMENT_URL="$(uci -q get tarasec_hotspot.main.payment_url)"
+echo "TaraSec hotspot: $HOTSPOT_ID"
+echo "Portal:          $PORTAL_URL"
+echo "QR/payment URL:  $PAYMENT_URL"
+echo
+echo "Use the QR/payment URL for printed signs and owner posters."
+EOF
+    chmod 755 /usr/bin/tarasec-hotspot-info
+}
+
+http_post_registration() {
+    body="hotspot_id=${HOTSPOT_ID}&fas_key=${FAS_KEY}&version=${VERSION}&portal=${PORTAL_URL}"
+    if have uclient-fetch; then
+        uclient-fetch -q -O - --post-data="$body" "$REGISTER_URL" >/dev/null 2>&1
+    elif have wget; then
+        wget -qO- --post-data="$body" "$REGISTER_URL" >/dev/null 2>&1
+    elif have curl; then
+        curl -fsS --data "$body" "$REGISTER_URL" >/dev/null 2>&1
     else
-        warn "openNDS package is installed but UCI configuration was not found."
+        return 1
+    fi
+}
+
+register_hotspot() {
+    log "Registering hotspot with TaraSec payment service..."
+    if http_post_registration; then
+        uci set tarasec_hotspot.main.registered='1'
+        uci commit tarasec_hotspot
+        log "Hotspot registration accepted."
+    else
+        uci set tarasec_hotspot.main.registered='0'
+        uci commit tarasec_hotspot
+        warn "Central registration is not available yet. Local hotspot configuration is complete, but paid authorization requires the TaraSec /hotspot service to accept this hotspot."
     fi
 }
 
@@ -172,28 +250,32 @@ register_identity() {
     if have taransvar-id; then
         log "Registering TaraSec identity..."
         taransvar-id init || warn "Identity initialization failed; hotspot remains operational."
-        taransvar-id register --platform openwrt --software-version "$VERSION" --capabilities hotspot,opennds,firewall4 || warn "Registry unavailable; registration will be retried later."
-    else
-        warn "Taransvar ID client is not installed yet; hotspot is locally operational and can register later."
+        taransvar-id register --platform openwrt --software-version "$VERSION" --capabilities hotspot,opennds,remote-fas,payments || warn "Registry unavailable; registration will be retried later."
     fi
 }
 
 summary() {
+    PAYMENT_URL="${PORTAL_URL}?h=${HOTSPOT_ID}"
     echo
     echo "TaraSec OpenWrt hotspot configured"
-    echo "  SSID:      $SSID"
-    echo "  Radio:     $RADIO"
-    echo "  Interface: br-tarasec"
-    echo "  Gateway:   $IPADDR"
-    echo "  Security:  open / captive portal"
-    echo "  LAN access from hotspot: blocked"
-    echo "  WAN access: allowed through OpenWrt firewall"
+    echo "  SSID:          $SSID"
+    echo "  Radio:         $RADIO"
+    echo "  Interface:     br-tarasec"
+    echo "  Gateway:       $IPADDR"
+    echo "  Hotspot ID:    $HOTSPOT_ID"
+    echo "  Portal/FAS:    $PORTAL_URL"
+    echo "  QR/payment:    $PAYMENT_URL"
+    echo "  FAS security:  level $FAS_SECURE_LEVEL / HTTPS"
+    echo "  LAN access:    blocked"
+    echo
+    echo "Run 'tarasec-hotspot-info' at any time to show the poster/QR URL."
     echo
 }
 
 main() {
     require_openwrt
     install_packages
+    load_or_create_identity
     choose_subnet
     choose_radio
     configure_network
@@ -201,7 +283,9 @@ main() {
     configure_firewall
     configure_wifi
     configure_opennds
+    install_helper
     restart_services
+    register_hotspot
     register_identity
     summary
 }
